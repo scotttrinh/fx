@@ -390,6 +390,38 @@ pub const Store = struct {
         return try alloc.dupe(u8, try decodeSavedText(scratch.allocator(), raw));
     }
 
+    pub const UsageReadError = sm.OpenError || error{ InvalidSessionFormat, SessionTreeTooDeep, Canceled };
+
+    /// Sums the provider-reported tokens of a root and its registered descendants.
+    /// Reads saved logs without taking writer locks. A child may be registered
+    /// before its first write, so a missing log contributes nothing.
+    pub fn sessionTreeUsage(store: *Store, alloc: Allocator, id: []const u8, cancel: *const std.atomic.Value(bool)) UsageReadError!types.Usage {
+        return store.readTreeUsage(alloc, id, null, 0, cancel);
+    }
+
+    fn readTreeUsage(store: *Store, alloc: Allocator, id: []const u8, parent: ?[]const u8, depth: usize, cancel: *const std.atomic.Value(bool)) UsageReadError!types.Usage {
+        if (cancel.load(.acquire)) return error.Canceled;
+        var peeked = store.manager.peek(alloc, id) catch |err| switch (err) {
+            error.NotFound => return .{},
+            else => return err,
+        };
+        defer peeked.deinit(alloc);
+        if (parent) |expected| {
+            if (peeked.role != .child or !std.mem.eql(u8, peeked.parent orelse return error.InvalidSessionFormat, expected)) return error.InvalidSessionFormat;
+        } else if (peeked.role != .root) return error.InvalidSessionFormat;
+
+        var usage = totals: {
+            var scratch = std.heap.ArenaAllocator.init(alloc);
+            defer scratch.deinit();
+            break :totals try decodeSavedUsage(scratch.allocator(), peeked.state.usage, id);
+        };
+        if (depth == 8 and peeked.state.children.items.len > 0) return error.SessionTreeTooDeep;
+        for (peeked.state.children.items) |child| {
+            usage.add(try store.readTreeUsage(alloc, child.id, id, depth + 1, cancel));
+        }
+        return usage;
+    }
+
     /// Every saved session's id, children included, owned by `arena`; null
     /// when the catalog cannot be read. Capture retention matches sessions
     /// to their capture refs with it (D98). The catalog lists roots only,
@@ -864,6 +896,17 @@ fn savedModel(arena: Allocator, prefs: ?[]const u8) Allocator.Error!?[]const u8 
 /// ignored. The caller decides what a value fx cannot read means.
 fn decodeUsage(a: Allocator, raw: []const u8) !types.Usage {
     return json_decode.parseFromSliceLeaky(types.Usage, a, raw, .{ .ignore_unknown_fields = true });
+}
+
+/// Missing or unreadable usage contributes no counts (D92).
+fn decodeSavedUsage(a: Allocator, raw: ?[]const u8, id: []const u8) Allocator.Error!types.Usage {
+    return decodeUsage(a, raw orelse return .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            debug_trace.logf("session", "event=sessions_v2_usage_reset session={s} reason={s} dropped=saved_usage", .{ id, @errorName(err) });
+            return .{};
+        },
+    };
 }
 
 /// The blob a `moved_files` or `compaction_records` value names,
@@ -4529,14 +4572,7 @@ pub const Session = struct {
     /// The totals the log's newest `set usage` holds. A value written
     /// before D92, or one fx cannot read, counts from zero.
     fn savedUsage(self: *Session, sa: Allocator) !types.Usage {
-        const raw = (try self.handle.state(sa)).usage orelse return .{};
-        return decodeUsage(sa, raw) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => {
-                debug_trace.logf("session", "event=sessions_v2_usage_reset session={s} reason={s} dropped=saved_usage", .{ self.id(), @errorName(err) });
-                return .{};
-            },
-        };
+        return decodeSavedUsage(sa, (try self.handle.state(sa)).usage, self.id());
     }
 
     /// A title the user chose. It differs from the derived one, so a
@@ -9590,6 +9626,28 @@ test "a child opens under the id its parent names, and its parent folds its line
     defer page.deinit();
     try testing.expectEqual(@as(usize, 1), page.items.len);
     try testing.expectEqualStrings(parent.id(), page.items[0].id);
+}
+
+test "session usage keeps valid totals when a child has an unreadable usage value" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    const alloc = testing.allocator;
+    var model = "test-model".*;
+    const parent = try Session.create(alloc, &t.store, "/w", .app, testSeed(&model));
+    defer parent.close();
+    try parent.commitTurn(assistantTurn("delegate", "ok"), types.ConversationLanguage.default());
+    try parent.recordUsage(.{ .input_tokens = 7, .output_tokens = 11 });
+    const child_id = "1786460757753-legacy";
+    try parent.appendChildLines(&.{.{ .spawned = .{ .child = child_id, .work_id = "w1" } }});
+    const child = try Session.openChild(alloc, &t.store, parent.id(), child_id, "/w", testSeed(&model));
+    defer child.close();
+    try child.commitTurn(assistantTurn("task", "done"), types.ConversationLanguage.default());
+    _ = try child.write(&.{.{ .set = .{ .key = .usage, .value = "\"legacy\"" } }});
+
+    const cancel: std.atomic.Value(bool) = .init(false);
+    const totals = try t.store.sessionTreeUsage(alloc, parent.id(), &cancel);
+    try testing.expectEqual(types.Usage{ .input_tokens = 7, .output_tokens = 11 }, totals);
 }
 
 test "capture retention's catalog lists a child beside its parent (D98)" {

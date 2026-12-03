@@ -889,24 +889,31 @@ pub fn composeUsageMenuHintRow(
     ctrl_c_pending: bool,
     usage_menu: render_input.UsageMenuProjection,
 ) !std.ArrayList(u8) {
-    const variants: []const []const u8 = if (!render_input.usageShowsTables(usage_menu)) &.{
-        "esc close",
-        "esc",
+    const variants: []const []const u8 = if (usage_menu.session_view != null) &.{
+        "ctrl+s provider     ctrl+r refresh     esc close",
+        "ctrl+s provider  esc",
+        "ctrl+s  esc",
+    } else if (!render_input.usageShowsTables(usage_menu)) &.{
+        "ctrl+s session     esc close",
+        "ctrl+s  esc",
     } else if (render_input.usageCodexHasPeriods(usage_menu)) &.{
-        "↑↓ navigate     tab period     ctrl+r refresh     esc close",
-        "↑↓ move  tab period  ctrl+r  esc",
-        "tab  ctrl+r  esc",
+        "↑↓ navigate     tab period     ctrl+s session     ctrl+r refresh     esc close",
+        "↑↓ move  tab period  ctrl+s session  ctrl+r  esc",
+        "tab  ctrl+s  ctrl+r  esc",
     } else if (render_input.usageIsPlan(usage_menu)) &.{
-        "ctrl+r refresh     esc close",
-        "ctrl+r  esc",
+        "ctrl+s session     ctrl+r refresh     esc close",
+        "ctrl+s session  ctrl+r  esc",
+        "ctrl+s  esc",
     } else if (usage_menu.detail) &.{
-        "↑↓ next model     esc back     ctrl+r refresh",
-        "↑↓ model  esc back  ctrl+r",
-        "↑↓  esc  ctrl+r",
+        "↑↓ next model     esc back     ctrl+s session     ctrl+r refresh",
+        "↑↓ model  esc back  ctrl+s session  ctrl+r",
+        "↑↓  esc  ctrl+s  ctrl+r",
     } else &.{
-        "↑↓ navigate     tab period     enter detail     ctrl+r refresh     esc close",
-        "↑↓ move  tab period  enter detail  ctrl+r  esc",
-        "↑↓  enter  tab  ctrl+r  esc",
+        "↑↓ navigate     tab period     enter detail     ctrl+s session     ctrl+r refresh     esc close",
+        "↑↓ navigate  tab period  enter detail  ctrl+s session  ctrl+r refresh  esc close",
+        "↑↓ move  tab period  enter detail  ctrl+s session  ctrl+r  esc",
+        "↑↓  tab period  enter  ctrl+s  ctrl+r  esc",
+        "↑↓  enter  tab  ctrl+s  ctrl+r  esc",
     };
     return composeVariantHintRow(alloc, width, ctrl_c_pending, variants);
 }

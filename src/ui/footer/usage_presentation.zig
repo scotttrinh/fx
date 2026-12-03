@@ -25,6 +25,7 @@ pub const max_model_rows: usize = 10;
 
 pub const Projection = struct {
     active: bool = false,
+    session_view: ?usage_menu.SessionView = null,
     period: Period = .month,
     selected_model: usize = 0,
     model_window_start: usize = 0,
@@ -157,7 +158,25 @@ fn tableRows(p: Projection) usize {
 
 const detail_rows: usize = 2 + 4 + 1 + 4 + 1 + 4;
 
+const session_token_rows = .{
+    .{ "input_tokens", "Input tokens" },
+    .{ "output_tokens", "Output tokens" },
+    .{ "cache_read_tokens", "Cache read tokens" },
+    .{ "cache_write_tokens", "Cache write tokens" },
+    .{ "reasoning_tokens", "Reasoning tokens" },
+};
+
+fn sessionTokenRowCount(view: usage_menu.SessionView) usize {
+    if (view != .ready) return 1;
+    var count: usize = 0;
+    inline for (session_token_rows) |row| {
+        if (@field(view.ready, row[0]) != null) count += 1;
+    }
+    return @max(count, 1);
+}
+
 pub fn desiredRowCount(p: Projection) usize {
+    if (p.session_view) |view| return 1 + sessionTokenRowCount(view);
     if (messageOnly(p)) return 3;
     if (isCodex(p)) return codexRows(p, codexSections(p, max_lines));
     if (isGrok(p)) return grokRows(grokSections(p, max_lines));
@@ -293,7 +312,33 @@ fn layout(p: Projection, visible_rows: usize, buf: *[max_lines]Line) []const Lin
     return buf[0..n];
 }
 
+fn composeSessionRow(alloc: Allocator, view: usage_menu.SessionView, row_index: u16, width: u16) !std.ArrayList(u8) {
+    if (row_index == 0) return row_text.composeTextRow(alloc, "This session (includes subagents)", width, ui_render.selected_completion_style, 0);
+    if (row_index > sessionTokenRowCount(view)) return .empty;
+    var buf: [64]u8 = undefined;
+    const text = switch (view) {
+        .loading => "Reading session usage…",
+        .unavailable => "Session usage is unavailable in this host",
+        .failed => "Could not read session usage. Press Ctrl+R to retry.",
+        .ready => |tokens| ready: {
+            var index = row_index;
+            inline for (session_token_rows) |row| {
+                if (@field(tokens, row[0])) |count| {
+                    index -= 1;
+                    if (index == 0) break :ready try std.mem.print(&buf, row[1] ++ ": {d}", .{count});
+                }
+            }
+            break :ready "No token usage recorded yet";
+        },
+    };
+    return row_text.composeTextRow(alloc, text, width, ui_render.dim_style, 0);
+}
+
 pub fn composeRow(alloc: Allocator, p: Projection, row_index: u16, visible_rows: u16, width: u16) !std.ArrayList(u8) {
+    if (p.session_view) |view| {
+        if (row_index >= visible_rows) return .empty;
+        return composeSessionRow(alloc, view, row_index, width);
+    }
     var buf: [max_lines]Line = undefined;
     const lines = layout(p, visible_rows, &buf);
     if (row_index >= lines.len or row_index >= visible_rows) return .empty;
@@ -2828,12 +2873,12 @@ test "the usage dashboard matches the catalog header, period tabs, selection sty
     var hint_80 = try input_presentation.composeUsageMenuHintRow(alloc, 80, false, p);
     defer hint_80.deinit(alloc);
     try testing.expect(std.mem.startsWith(u8, hint_80.items, ui_render.dim_style));
-    try testing.expect(std.mem.find(u8, hint_80.items, "↑↓ navigate     tab period     enter detail     ctrl+r refresh     esc close") != null);
+    try testing.expect(std.mem.find(u8, hint_80.items, "↑↓ navigate  tab period  enter detail  ctrl+s session  ctrl+r refresh  esc close") != null);
 
     var hint_50 = try input_presentation.composeUsageMenuHintRow(alloc, 50, false, p);
     defer hint_50.deinit(alloc);
     try testing.expect(std.mem.startsWith(u8, hint_50.items, ui_render.dim_style));
-    try testing.expect(std.mem.find(u8, hint_50.items, "↑↓ move  tab period  enter detail  ctrl+r  esc") != null);
+    try testing.expect(std.mem.find(u8, hint_50.items, "↑↓  tab period  enter  ctrl+s  ctrl+r  esc") != null);
 
     // Codex and Grok filterable lists also filter and show "No matching models" when empty.
     var codex_snap = try codexSnapshot(.ready, test_business);

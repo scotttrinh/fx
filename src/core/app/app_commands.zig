@@ -1044,6 +1044,11 @@ pub fn Handlers(comptime App: type) type {
         pub fn reloadUsageMenu(app: *App, period: usage.Period) !void {
             if (comptime !@hasField(App, "usage_dashboard")) return;
             _ = period;
+            if (app.input_runtime.usage_menu.session_view != null) {
+                app.input_runtime.usage_menu.session_view = .loading;
+                app.shell.render_requests.request(.footer);
+                return;
+            }
             _ = app.usage_dashboard.refresh();
             try installUsageSnapshot(app);
         }
@@ -1054,12 +1059,19 @@ pub fn Handlers(comptime App: type) type {
         pub fn collectUsageDashboardFacts(app: *App) !bool {
             if (comptime !@hasField(App, "usage_dashboard")) return false;
             const menu = &app.input_runtime.usage_menu;
+            const id = if (menu.needsSessionRead() and comptime agents.hasAgentField(App, "session_persistence")) blk: {
+                const screen = agents.screenAgentOf(app);
+                const root = if (comptime agents.hasAgentField(App, "root_instance")) screen.root_instance orelse screen else screen;
+                const session = root.session_persistence.v2 orelse break :blk null;
+                break :blk session.id();
+            } else null;
+            const session_changed = menu.collectSessionView(if (id != null) io_mod.homeDir() else null, id);
             if (!menu.active) return false;
             app.usage_dashboard.tick();
             const changed = app.usage_dashboard.generationCount() != menu.generation;
             const shown_minute = if (menu.snapshot) |*s| @divFloor(s.now_ms, std.time.ms_per_min) else 0;
             const minute_turned = @divFloor(app.usage_dashboard.nowMs(), std.time.ms_per_min) != shown_minute;
-            if (!changed and !minute_turned) return false;
+            if (!changed and !minute_turned) return session_changed;
             try installUsageSnapshot(app);
             return true;
         }

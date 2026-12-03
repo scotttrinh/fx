@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { FX_BIN, fxChildEnv } from "../evals/eval-helpers";
 import {
   fakeGatewayFinalText,
+  fakeGatewayToolCall,
   isEmptyComposerLine,
   lastComposerLine,
   startDynamicFakeGateway,
@@ -110,6 +111,67 @@ function start(prefix: string, options: UsageFakeOptions, chat?: (body: string) 
 }
 
 describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
+  test("This session includes subagent usage and keeps it on resume", async () => {
+    const childTask = "COUNT_CHILD_USAGE";
+    const callId = "usage_child_call";
+    const { env, home } = start("fx-tui-session-usage-", { report: (from) => rows(from) }, (body) => {
+      if (body.includes(childTask) && !body.includes(callId)) return fakeGatewayFinalText("Child usage recorded");
+      if (!body.includes(callId)) {
+        return fakeGatewayToolCall(callId, "subagent", {
+          request: { action: "message", agent: "helper", message: childTask },
+        });
+      }
+      if (!body.includes("Child usage recorded") && !body.includes('"usage_wait_call"')) {
+        return fakeGatewayToolCall("usage_wait_call", "subagent", { request: { action: "wait" } });
+      }
+      return fakeGatewayFinalText("Main usage recorded");
+    });
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ session_titles: false }));
+    const stderrPath = join(home, "stderr.log");
+    const options = {
+      env: { ...env, AI_GATEWAY_API_KEY: "e2e-usage-key", FX_PERMISSION_MODE: "full-access" },
+      stderrPath,
+      width: 110,
+      height: 32,
+    };
+    session = await TmuxSession.create(options);
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("/usage");
+    await session.waitForText("ctrl+s session", TIMEOUT);
+    await session.sendHexBytes(["13"]);
+    await session.waitForText("No token usage recorded yet", TIMEOUT);
+    await session.sendKeys("Escape");
+    await session.waitForPane((pane) => !pane.includes("ctrl+s provider"), TIMEOUT);
+    await session.sendText("Ask a helper to do work");
+    await session.waitForReplyAndTurnEnd("Main usage recorded", TIMEOUT);
+
+    async function checkTotals(active: TmuxSession) {
+      await active.sendText("/usage");
+      await active.waitForText("ctrl+s session", TIMEOUT);
+      await active.sendHexBytes(["13"]);
+      const pane = await active.waitForText("Output tokens: 10", TIMEOUT);
+      expect(pane).toContain("This session");
+      expect(pane).toContain("Input tokens: 6");
+      await active.sendHexBytes(["13"]);
+      await active.waitForText("ctrl+s session", TIMEOUT);
+      await active.sendKeys("Escape");
+      await active.waitForPane((pane) => !pane.includes("ctrl+s session"), TIMEOUT);
+    }
+
+    await checkTotals(session);
+    await session.sendText("/quit");
+    await session.waitForSessionEnd(TIMEOUT);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+    await session.kill();
+    session = await TmuxSession.create({ ...options, cmd: `"${FX_BIN}" -c` });
+    await session.waitForText("Main usage recorded", TIMEOUT);
+    await checkTotals(session);
+    await session.sendText("/quit");
+    await session.waitForSessionEnd(TIMEOUT);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  }, TIMEOUT * 3);
+
   test(
     "an API key's /usage shows AI Gateway's spend by period and model",
     async () => {
@@ -352,7 +414,7 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       const pane80 = await session.waitForText("Usage 14  today  7d  [month]", TIMEOUT);
       expect(pane80).toContain("Usage 14  today  7d  [month]     API key (AI_GATEWAY_API_KEY) · updated just now");
       expect(pane80).toContain("4 more");
-      expect(pane80).toContain("↑↓ navigate     tab period     enter detail     ctrl+r refresh     esc close");
+      expect(pane80).toContain("↑↓ navigate  tab period  enter detail  ctrl+s session  ctrl+r refresh  esc close");
       expect(pane80).not.toContain("❯");
 
       await session.sendHexBytes(["6f", "70"]);
@@ -365,7 +427,7 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       expect(filtered80).not.toContain("4 more");
 
       await session.resizeWindow(50, 34, 400);
-      const filtered50 = await session.waitForText("↑↓ move  tab period  enter detail  ctrl+r  esc", TIMEOUT);
+      const filtered50 = await session.waitForText("↑↓  tab period  enter  ctrl+s  ctrl+r  esc", TIMEOUT);
       expect(filtered50).toContain("Usage 4  today  7d  [month]");
       expect(filtered50).toContain("┃ op");
 

@@ -1214,6 +1214,7 @@ const App = struct {
         };
         // Cancel a /usage or /credits fetch in flight before shutdown continues.
         self.usage_dashboard.deinit();
+        self.input_runtime.usage_menu.deinit();
         self.credits_lookup.leaveForExit();
         // The Token Pass check never renews a sign-in, so stopping it
         // returns at once.

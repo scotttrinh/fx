@@ -99,7 +99,7 @@ pub const Runtime = struct {
         self.paste.deinit(alloc);
         self.info_panel.close();
         self.effort_menu.close(alloc);
-        self.usage_menu.close();
+        self.usage_menu.deinit();
         self.edit_state.deinit(alloc);
         self.picker.deinit(alloc);
         self.composer_history.deinit(alloc);

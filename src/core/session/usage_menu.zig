@@ -1,9 +1,12 @@
-//! Navigation state of the `/usage` dashboard. The numbers come from
-//! `usage.Dashboard`; this only remembers which period the model table
-//! lists, the selected model, and whether its detail screen is open.
+//! Navigation state of `/usage` and the background read for its session view.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const usage = @import("../../usage/usage.zig");
+const types = @import("../shared/types.zig");
+const io_mod = @import("../shared/io.zig");
+const debug_trace = @import("../shared/debug_trace.zig");
+const session_adapter = @import("session_adapter.zig");
 const fuzzy_match = @import("../shared/fuzzy_match.zig");
 const list_window = @import("../shared/list_window.zig");
 
@@ -90,8 +93,60 @@ pub fn filteredCodexShares(
     return buf[0..count];
 }
 
+pub const SessionView = union(enum) {
+    loading,
+    unavailable,
+    failed,
+    ready: types.Usage,
+};
+
+const SessionRead = struct {
+    const alloc = std.heap.c_allocator;
+    home: []u8,
+    id: []u8,
+    task: std.Io.Future(void) = undefined,
+    cancel: std.atomic.Value(bool) = .init(false),
+    done: std.atomic.Value(bool) = .init(false),
+    result: SessionView = undefined,
+
+    fn start(home: []const u8, id: []const u8) !*SessionRead {
+        const read = try alloc.create(SessionRead);
+        errdefer alloc.destroy(read);
+        const owned_home = try alloc.dupe(u8, home);
+        errdefer alloc.free(owned_home);
+        const owned_id = try alloc.dupe(u8, id);
+        errdefer alloc.free(owned_id);
+        read.* = .{ .home = owned_home, .id = owned_id };
+        read.task = try io_mod.getIo().concurrent(run, .{read});
+        return read;
+    }
+
+    fn run(self: *SessionRead) void {
+        self.result = self.readTotals() catch |err| result: {
+            if (err != error.Canceled) debug_trace.logf("usage", "session usage read failed: {s}", .{@errorName(err)});
+            break :result .failed;
+        };
+        self.done.store(true, .release);
+    }
+
+    fn readTotals(self: *SessionRead) !SessionView {
+        var store = try session_adapter.Store.open(alloc, self.home);
+        defer store.deinit(alloc);
+        return .{ .ready = try store.sessionTreeUsage(alloc, self.id, &self.cancel) };
+    }
+
+    fn destroy(self: *SessionRead) void {
+        self.task.await(io_mod.getIo());
+        alloc.free(self.id);
+        alloc.free(self.home);
+        alloc.destroy(self);
+    }
+};
+
 pub const State = struct {
     active: bool = false,
+    session_view: ?SessionView = null,
+    session_read: ?*SessionRead = null,
     /// The period the model table lists. Kept across opens.
     period: usage.Period = .month,
     selected_model: usize = 0,
@@ -107,6 +162,7 @@ pub const State = struct {
         if (self.snapshot) |*old| old.deinit();
         self.* = .{
             .active = true,
+            .session_read = self.session_read,
             .period = self.period,
             .snapshot = snapshot,
             .generation = generation,
@@ -136,13 +192,68 @@ pub const State = struct {
 
     pub fn close(self: *State) void {
         if (self.snapshot) |*old| old.deinit();
-        self.* = .{ .period = self.period };
+        self.leaveSessionView();
+        self.* = .{ .period = self.period, .session_read = self.session_read };
+    }
+
+    pub fn deinit(self: *State) void {
+        self.close();
+        if (self.session_read) |read| read.destroy();
+        self.session_read = null;
+    }
+
+    pub fn toggleSessionView(self: *State) void {
+        if (self.session_view == null) {
+            self.session_view = .loading;
+        } else {
+            self.leaveSessionView();
+        }
+    }
+
+    fn leaveSessionView(self: *State) void {
+        self.session_view = null;
+        if (self.session_read) |read| read.cancel.store(true, .release);
+    }
+
+    pub fn needsSessionRead(self: *const State) bool {
+        const view = self.session_view orelse return false;
+        return view == .loading;
+    }
+
+    pub fn collectSessionView(self: *State, home: ?[]const u8, id: ?[]const u8) bool {
+        if (comptime builtin.single_threaded) {
+            if (!self.needsSessionRead()) return false;
+            self.session_view = .unavailable;
+            return true;
+        }
+        if (self.session_read) |read| {
+            if (!read.done.load(.acquire)) return false;
+            const use_result = !read.cancel.load(.acquire);
+            const result = read.result;
+            read.destroy();
+            self.session_read = null;
+            if (use_result) {
+                self.session_view = result;
+                return true;
+            }
+        }
+        if (!self.needsSessionRead()) return false;
+        if (home != null and id != null) {
+            self.session_read = SessionRead.start(home.?, id.?) catch |err| {
+                debug_trace.logf("usage", "session usage read did not start: {s}", .{@errorName(err)});
+                self.session_view = .failed;
+                return true;
+            };
+            return false;
+        }
+        self.session_view = .unavailable;
+        return true;
     }
 
     /// Lists `period` in the model table. Each period lists other models,
     /// so the selection starts over. Returns whether anything changed.
     pub fn setPeriod(self: *State, period: usage.Period) bool {
-        if (!self.active or self.detail or period == self.period) return false;
+        if (!self.active or self.session_view != null or self.detail or period == self.period) return false;
         self.period = period;
         self.selected_model = 0;
         self.model_window_start = 0;
@@ -169,7 +280,7 @@ pub const State = struct {
     /// ↑↓ in the table or on a detail screen (the next model's details).
     /// The Codex list has no selection, so ↑↓ scrolls it.
     pub fn moveModel(self: *State, delta: i32, visible_model_rows: usize, query: []const u8) bool {
-        if (!self.active or delta == 0) return false;
+        if (!self.active or self.session_view != null or delta == 0) return false;
         if (self.snapshot) |*s| if (s.scope == .codex) return self.scrollCodex(s, delta, visible_model_rows, query);
         const count = self.filteredModelCount(query);
         if (count == 0) return false;
@@ -186,7 +297,7 @@ pub const State = struct {
 
     /// Enter: the selected model's detail screen.
     pub fn openDetail(self: *State, query: []const u8) bool {
-        if (!self.active or self.detail) return false;
+        if (!self.active or self.session_view != null or self.detail) return false;
         const count = self.filteredModelCount(query);
         if (count == 0) return false;
         self.selected_model = @min(self.selected_model, count - 1);
@@ -196,7 +307,7 @@ pub const State = struct {
 
     /// Esc on a detail screen: back to the table.
     pub fn closeDetail(self: *State) bool {
-        if (!self.detail) return false;
+        if (self.session_view != null or !self.detail) return false;
         self.detail = false;
         return true;
     }

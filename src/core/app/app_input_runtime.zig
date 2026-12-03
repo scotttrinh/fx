@@ -4,6 +4,7 @@ const testing_allocator = @import("../shared/testing_allocator.zig");
 const ctrl_o_byte: u8 = 15;
 const ctrl_p_byte: u8 = 16;
 const ctrl_r_byte: u8 = 18;
+const ctrl_s_byte: u8 = 19;
 const ctrl_t_byte: u8 = 20;
 const ctrl_v_byte: u8 = 22;
 const ctrl_d_byte: u8 = 4;
@@ -1934,6 +1935,12 @@ pub fn Runtime(comptime App: type) type {
                         debug_trace.logf("input", "wait card dropped key byte=0x{x} reason=card_holds_keys", .{byte});
                     } else if ((comptime runtime_profile.allows(App, .profile_usage)) and usageMenuActive(app)) {
                         try reloadUsageMenu(app, app.input_runtime.usage_menu.period);
+                    }
+                },
+                ctrl_s_byte => {
+                    if (usageMenuActive(app) and !waitCardHoldsKeys(app, agent)) {
+                        app.input_runtime.usage_menu.toggleSessionView();
+                        app.shell.render_requests.request(.footer);
                     }
                 },
                 ctrl_v_byte => {

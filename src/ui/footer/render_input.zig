@@ -328,6 +328,7 @@ pub fn usageMenuProjection(
 ) UsageMenuProjection {
     return .{
         .active = menu.active,
+        .session_view = menu.session_view,
         .period = menu.period,
         .selected_model = menu.selected_model,
         .model_window_start = menu.model_window_start,
