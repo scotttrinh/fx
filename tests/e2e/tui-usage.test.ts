@@ -110,6 +110,16 @@ function start(prefix: string, options: UsageFakeOptions, chat?: (body: string) 
   return { home, clock, fake, env };
 }
 
+async function selectLastProviderTab(active: TmuxSession) {
+  await active.waitForText("[session]", TIMEOUT);
+  await active.sendKeys("BTab");
+}
+
+async function openProviderUsage(active: TmuxSession) {
+  await active.sendText("/usage");
+  await selectLastProviderTab(active);
+}
+
 describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
   test("This session includes subagent usage and keeps it on resume", async () => {
     const childTask = "COUNT_CHILD_USAGE";
@@ -138,25 +148,25 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
     session = await TmuxSession.create(options);
     await session.waitForComposer(TIMEOUT);
     await session.sendText("/usage");
-    await session.waitForText("ctrl+s session", TIMEOUT);
-    await session.sendHexBytes(["13"]);
-    await session.waitForText("No token usage recorded yet", TIMEOUT);
+    const initial = await session.waitForText("No token usage recorded yet", 5_000);
+    expect(initial).toContain("Usage  [session]  today  7d  month");
     await session.sendKeys("Escape");
-    await session.waitForPane((pane) => !pane.includes("ctrl+s provider"), TIMEOUT);
+    await session.waitForPane((pane) => !pane.includes("[session]"), TIMEOUT);
     await session.sendText("Ask a helper to do work");
     await session.waitForReplyAndTurnEnd("Main usage recorded", TIMEOUT);
 
     async function checkTotals(active: TmuxSession) {
       await active.sendText("/usage");
-      await active.waitForText("ctrl+s session", TIMEOUT);
-      await active.sendHexBytes(["13"]);
       const pane = await active.waitForText("Output tokens: 10", TIMEOUT);
+      expect(pane).toContain("Usage  [session]  today  7d  month");
       expect(pane).toContain("This session");
       expect(pane).toContain("Input tokens: 6");
-      await active.sendHexBytes(["13"]);
-      await active.waitForText("ctrl+s session", TIMEOUT);
+      await active.sendKeys("Right");
+      await active.waitForText("session  [today]", TIMEOUT);
+      await active.sendKeys("Left");
+      await active.waitForText("Usage  [session]", TIMEOUT);
       await active.sendKeys("Escape");
-      await active.waitForPane((pane) => !pane.includes("ctrl+s session"), TIMEOUT);
+      await active.waitForPane((pane) => !pane.includes("[session]"), TIMEOUT);
     }
 
     await checkTotals(session);
@@ -180,8 +190,8 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
         env: { ...env, AI_GATEWAY_API_KEY: "e2e-usage-key" },
       });
       await session.waitForComposer(TIMEOUT);
-      await session.sendText("/usage");
-      const month = await session.waitForText("Usage 2  today  7d  [month]", TIMEOUT);
+      await openProviderUsage(session);
+      const month = await session.waitForText("Usage 2  session  today  7d  [month]", TIMEOUT);
       expect(month).toContain("API key (AI_GATEWAY_API_KEY) · updated");
       expect(month).toContain("  model");
       expect(month).toMatch(/today\s+\$0\.5000\s+2\s/);
@@ -198,10 +208,12 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       ]);
 
       await session.sendKeys("Tab");
-      const today = await session.waitForText("Usage 1  [today]  7d  month", TIMEOUT);
+      await session.waitForText("[session]", TIMEOUT);
+      await session.sendKeys("Tab");
+      const today = await session.waitForText("Usage 1  session  [today]  7d  month", TIMEOUT);
       expect(today).not.toContain("provider/month");
       await session.sendKeys("Tab");
-      const week = await session.waitForText("Usage 2  today  [7d]  month", TIMEOUT);
+      const week = await session.waitForText("Usage 2  session  today  [7d]  month", TIMEOUT);
       expect(week).toContain("provider/week");
       expect(week).not.toContain("provider/month");
 
@@ -213,8 +225,8 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       await session.sendKeys("Escape");
       await session.waitForPane((pane) => !pane.includes("tab period"), TIMEOUT);
       // Reopening inside the floor shows the cache without reading again.
-      await session.sendText("/usage");
-      await session.waitForText("Usage 2  today  [7d]  month", TIMEOUT);
+      await openProviderUsage(session);
+      await session.waitForText("Usage 2  session  today  7d  [month]", TIMEOUT);
       expect(fake.reportRanges()).toHaveLength(4);
       const pane = await session.capturePane();
       expect(pane).not.toContain("e2e-usage-key");
@@ -246,8 +258,8 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       await session.waitForComposer(TIMEOUT);
       // Another fx renews the shared login after this one read it.
       rotateFxLogin(home, "rotated-token");
-      await session.sendText("/usage");
-      const month = await session.waitForText("Usage 2  today  7d  [month]", TIMEOUT);
+      await openProviderUsage(session);
+      const month = await session.waitForText("Usage 2  session  today  7d  [month]", TIMEOUT);
       expect(month).toContain("(fx login) · updated");
       expect(month).toMatch(/month\s+\$2\.50\s+6\s/);
       expect(fake.requests.filter((request) => request.path === "/v1/report").map((request) => request.authorization)).toEqual([
@@ -274,9 +286,9 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       writeChatGptLogin(home, "acct_e2e");
       session = await TmuxSession.create({ env: { ...env, FX_PROVIDER: "codex", FX_MODEL: "gpt-5.6-sol" } });
       await session.waitForComposer(TIMEOUT);
-      await session.sendText("/usage");
+      await openProviderUsage(session);
       const pane = await session.waitForText("gpt-e2e-large", TIMEOUT);
-      expect(pane).toContain("Usage 2  today  7d  [month]");
+      expect(pane).toContain("Usage 2  session  today  7d  [month]");
       expect(pane).toContain("codex (ChatGPT), samdoe · updated");
       expect(pane).toContain("42%");
       expect(pane).toContain("pro");
@@ -299,7 +311,7 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       writeGrokLogin(home, "acct_grok_e2e");
       session = await TmuxSession.create({ env: { ...env, FX_PROVIDER: "grok", FX_MODEL: "grok-4.20" } });
       await session.waitForComposer(TIMEOUT);
-      await session.sendText("/usage");
+      await openProviderUsage(session);
       const pane = await session.waitForText("SuperGrok Heavy", TIMEOUT);
       expect(pane).toContain("Usage 2");
       expect(pane).toContain("grok (xAI) · updated");
@@ -307,7 +319,11 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       expect(pane).toContain("$12.50");
       expect(pane).toContain("$3.00 of $100.00");
       expect(pane).toContain("ctrl+r refresh");
-      expect(pane).not.toContain("tab period");
+      expect(pane).toContain("session  [provider]");
+      await session.sendKeys("Tab");
+      await session.waitForText("[session]  provider", TIMEOUT);
+      await session.sendKeys("BTab");
+      await session.waitForText("session  [provider]", TIMEOUT);
       expect(fake.requests.map((request) => request.path).sort()).toEqual(["/billing", "/settings"]);
       for (const request of fake.requests) {
         expect(request.grokUser).toBe("acct_grok_e2e");
@@ -341,7 +357,7 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
           env: { ...env, AI_GATEWAY_API_KEY: "e2e-usage-key" },
         });
         await session.waitForComposer(TIMEOUT);
-        await session.sendText("/usage");
+        await openProviderUsage(session);
         await weekStarted;
         const partial = await session.waitForText("fetching month usage…", 5_000);
         expect(partial).toContain("updating…");
@@ -351,6 +367,8 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
         expect(partial).not.toContain("fetching usage from AI Gateway");
         expect(partial).not.toContain("provider/month");
 
+        await session.sendKeys("Tab");
+        await session.waitForText("[session]", TIMEOUT);
         await session.sendKeys("Tab");
         const todayTab = await session.waitForText("provider/today", 5_000);
         expect(todayTab).toContain("[today]");
@@ -410,15 +428,15 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
         height: 34,
       });
       await session.waitForComposer(TIMEOUT);
-      await session.sendText("/usage");
-      const pane80 = await session.waitForText("Usage 14  today  7d  [month]", TIMEOUT);
-      expect(pane80).toContain("Usage 14  today  7d  [month]     API key (AI_GATEWAY_API_KEY) · updated just now");
+      await openProviderUsage(session);
+      const pane80 = await session.waitForText("Usage 14  session  today  7d  [month]", TIMEOUT);
+      expect(pane80).toMatch(/Usage 14  session  today  7d  \[month\]\s+API key .* · updated just now/);
       expect(pane80).toContain("4 more");
-      expect(pane80).toContain("↑↓ navigate  tab period  enter detail  ctrl+s session  ctrl+r refresh  esc close");
+      expect(pane80).toContain("↑↓ navigate     tab period     enter detail     ctrl+r refresh     esc close");
       expect(pane80).not.toContain("❯");
 
       await session.sendHexBytes(["6f", "70"]);
-      const filtered80 = await session.waitForText("Usage 4  today  7d  [month]", TIMEOUT);
+      const filtered80 = await session.waitForText("Usage 4  session  today  7d  [month]", TIMEOUT);
       expect(filtered80).toContain("┃ op");
       expect(filtered80).toContain("anthropic/claude-opus-4-6");
       expect(filtered80).toContain("openai/gpt-5");
@@ -427,8 +445,9 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       expect(filtered80).not.toContain("4 more");
 
       await session.resizeWindow(50, 34, 400);
-      const filtered50 = await session.waitForText("↑↓  tab period  enter  ctrl+s  ctrl+r  esc", TIMEOUT);
-      expect(filtered50).toContain("Usage 4  today  7d  [month]");
+      const filtered50 = await session.waitForText("↑↓ move  tab period  enter detail  ctrl+r  esc", TIMEOUT);
+      expect(filtered50).toContain("Usage 4  [month]");
+      expect(filtered50).toContain("session  today  7d  [month]");
       expect(filtered50).toContain("┃ op");
 
       await session.sendKeys("Down");
@@ -444,7 +463,7 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       // Esc 1: leave the detail for the table, which keeps the query.
       await session.sendKeys("Escape");
       const back = await session.waitForPane(
-        (pane) => pane.includes("Usage 4  today  7d  [month]") && !pane.includes("model 3 of 4"),
+        (pane) => pane.includes("Usage 4  [month]") && !pane.includes("model 3 of 4"),
         TIMEOUT,
       );
       expect(back).toContain("┃ op");
@@ -481,7 +500,7 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
           env: { ...env, AI_GATEWAY_API_KEY: "e2e-usage-key" },
         });
         await session.waitForComposer(TIMEOUT);
-        await session.sendText("/usage");
+        await openProviderUsage(session);
         await monthStarted;
         const loading = await session.waitForText("fetching month usage…", 5_000);
         expect(loading).toContain("updating…");
@@ -525,8 +544,9 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
 
       // Ctrl+F (0x06) opens /usage with an empty search box instead of filtering on the draft.
       await session.sendHexBytes(["06"]);
-      const opened = await session.waitForText("tab period", TIMEOUT);
-      expect(opened).toContain("Usage 2  today  7d  [month]");
+      await selectLastProviderTab(session);
+      const opened = await session.waitForText("Usage 2  session  today  7d  [month]", TIMEOUT);
+      expect(opened).toContain("tab period");
       expect(opened).not.toContain(draft);
       expect(opened).not.toContain("No matching models");
 
@@ -536,8 +556,8 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       // Typed /usage with an empty composer still closes cleanly to an empty composer.
       await session.sendKeys("C-u");
       await session.waitForPane((pane) => !pane.includes(draft), TIMEOUT);
-      await session.sendText("/usage");
-      await session.waitForText("Usage 2  today  7d  [month]", TIMEOUT);
+      await openProviderUsage(session);
+      await session.waitForText("Usage 2  session  today  7d  [month]", TIMEOUT);
       await session.sendKeys("Escape");
       await session.waitForPane((pane) => !pane.includes("tab period") && !pane.includes(draft), TIMEOUT);
     },
@@ -566,6 +586,7 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
 
       await browseAwayFromDraft(session, "keep my browsed draft", "prior prompt");
       await session.sendHexBytes(["06"]);
+      await selectLastProviderTab(session);
       await session.waitForText("tab period", TIMEOUT);
       await session.sendKeys("Escape");
       await session.waitForPane((pane) => !pane.includes("tab period"), TIMEOUT);
@@ -615,6 +636,7 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
 
       await browseAwayFromDraft(session, "keep my browsed draft", "failing prompt");
       await session.sendHexBytes(["06"]);
+      await selectLastProviderTab(session);
       await session.waitForText("tab period", TIMEOUT);
 
       // The failed prompt closes /usage and finds the composer holding the draft.
@@ -644,6 +666,7 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       await session.sendLiteralText(draft);
       await session.waitForText(draft, TIMEOUT);
       await session.sendHexBytes(["06"]);
+      await selectLastProviderTab(session);
       await session.waitForText("tab period", TIMEOUT);
       await session.sendLiteralText("prov");
       await session.waitForText("┃ prov", TIMEOUT);
@@ -666,13 +689,15 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       });
       await session.waitForComposer(TIMEOUT);
 
-      await session.sendText("/usage");
-      await session.waitForText("Usage 2  today  7d  [month]", TIMEOUT);
+      await openProviderUsage(session);
+      await session.waitForText("Usage 2  session  today  7d  [month]", TIMEOUT);
       await session.sendLiteralText("/provider codex");
       await session.waitForText("┃ /provider codex", TIMEOUT);
       await session.sendKeys("Right");
       await session.sendKeys("Tab");
-      const pane = await session.waitForText("Usage 0  [today]  7d  month", 5_000);
+      await session.waitForText("[session]", TIMEOUT);
+      await session.sendKeys("Tab");
+      const pane = await session.waitForText("Usage 0  session  [today]  7d  month", 5_000);
       const composer = pane.split("\n").find((line) => line.includes("┃")) ?? "";
       expect(composer).toContain("/provider codex");
     },
@@ -689,8 +714,8 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       });
       await session.waitForComposer(TIMEOUT);
 
-      await session.sendText("/usage");
-      await session.waitForText("Usage 2  today  7d  [month]", TIMEOUT);
+      await openProviderUsage(session);
+      await session.waitForText("Usage 2  session  today  7d  [month]", TIMEOUT);
       await session.sendLiteralText("op");
       await session.waitForText("┃ op", TIMEOUT);
       await session.sendHexBytes(["18"]);
@@ -723,8 +748,8 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       });
       await session.waitForComposer(TIMEOUT);
 
-      await session.sendText("/usage");
-      await session.waitForText("Usage 2  today  7d  [month]", TIMEOUT);
+      await openProviderUsage(session);
+      await session.waitForText("Usage 2  session  today  7d  [month]", TIMEOUT);
       const pasteBytes = Buffer.from(`\x1b[200~${pngPath}\x1b[201~`, "utf8");
       await session.sendHexBytes(Array.from(pasteBytes, (b) => b.toString(16).padStart(2, "0")));
       const during = await session.waitForText("tiny.png", 5_000);
@@ -751,13 +776,15 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       });
       await session.waitForComposer(TIMEOUT);
 
-      await session.sendText("/usage");
-      await session.waitForText("Usage 2  today  7d  [month]", TIMEOUT);
+      await openProviderUsage(session);
+      await session.waitForText("Usage 2  session  today  7d  [month]", TIMEOUT);
       const pasteBytes = Buffer.from("\x1b[200~$demo\x1b[201~", "utf8");
       await session.sendHexBytes(Array.from(pasteBytes, (b) => b.toString(16).padStart(2, "0")));
       await session.waitForText("┃ $demo", 5_000);
       await session.sendKeys("Tab");
-      const switched = await session.waitForText("Usage 0  [today]  7d  month", 5_000);
+      await session.waitForText("[session]", TIMEOUT);
+      await session.sendKeys("Tab");
+      const switched = await session.waitForText("Usage 0  session  [today]  7d  month", 5_000);
       expect(switched).toContain("[today]");
     },
     TIMEOUT,
@@ -799,6 +826,7 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       await session.waitForText("[Image 1]", TIMEOUT);
 
       await session.sendHexBytes(["06"]);
+      await selectLastProviderTab(session);
       await session.waitForText("tab period", TIMEOUT);
       await session.sendLiteralText("gp");
       await session.waitForText("┃ gp", TIMEOUT);
@@ -840,13 +868,14 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       await session.sendLiteralText("keep draft");
       await session.waitForText("┃ keep draft", TIMEOUT);
       await session.sendHexBytes(["06"]);
-      await session.waitForText("Usage 2  today  7d  [month]", TIMEOUT);
+      await selectLastProviderTab(session);
+      await session.waitForText("Usage 2  session  today  7d  [month]", TIMEOUT);
 
       // The exit hint used to replace only the hint row while /usage stayed
       // open, so the menu looked closed and came back when the hint timed out.
       await session.sendHexBytes(["03"]);
       const closed = await session.waitForPane(
-        (pane) => !pane.includes("Usage 2  today") && pane.includes("┃ keep draft"),
+        (pane) => !pane.includes("Usage 2  session  today") && pane.includes("┃ keep draft"),
         5_000,
       );
       expect(closed).not.toContain("press ctrl+c again to exit");
@@ -857,7 +886,7 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       // Typing goes to the draft, not to a /usage search.
       await session.sendLiteralText("!");
       const typed = await session.waitForText("┃ keep draft!", 5_000);
-      expect(typed).not.toContain("Usage 2  today");
+      expect(typed).not.toContain("Usage 2  session  today");
     },
     TIMEOUT,
   );
@@ -886,11 +915,12 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       await session.sendHexBytes(["03"]);
       await session.waitForText("press ctrl+c again to exit", 5_000);
       await session.sendHexBytes(["06"]);
-      await session.waitForText("Usage 2  today  7d  [month]", TIMEOUT);
+      await selectLastProviderTab(session);
+      await session.waitForText("Usage 2  session  today  7d  [month]", TIMEOUT);
 
       await session.sendHexBytes(["03"]);
       const closed = await session.waitForPane(
-        (pane) => !pane.includes("Usage 2  today") && !pane.includes("press ctrl+c again to exit"),
+        (pane) => !pane.includes("Usage 2  session  today") && !pane.includes("press ctrl+c again to exit"),
         5_000,
       );
       expect(closed).toContain("┃");
@@ -958,12 +988,12 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       });
       await session.waitForComposer(TIMEOUT);
 
-      await session.sendText("/usage");
-      await session.waitForText("Usage 2  today  7d  [month]", TIMEOUT);
+      await openProviderUsage(session);
+      await session.waitForText("Usage 2  session  today  7d  [month]", TIMEOUT);
       await session.sendLiteralText("gpt");
-      await session.waitForText("Usage 1  today  7d  [month]", TIMEOUT);
+      await session.waitForText("Usage 1  session  today  7d  [month]", TIMEOUT);
       await session.sendHexBytes(["03"]);
-      await session.waitForText("Usage 2  today  7d  [month]", TIMEOUT);
+      await session.waitForText("Usage 2  session  today  7d  [month]", TIMEOUT);
       await session.sendKeys("Enter");
       const detail = await session.waitForText("Usage: openai/gpt-5", 5_000);
       expect(detail).toContain("model 2 of 2");
@@ -1024,8 +1054,8 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       await session.sendText("restore my failed prompt");
       await seenGate;
 
-      await session.sendText("/usage");
-      await session.waitForText("Usage 2  today  7d  [month]", TIMEOUT);
+      await openProviderUsage(session);
+      await session.waitForText("Usage 2  session  today  7d  [month]", TIMEOUT);
 
       releaseFail();
       const restored = await session.waitForPane((pane) => {
@@ -1103,7 +1133,7 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
 
       session = await TmuxSession.create({ env });
       await session.waitForComposer(TIMEOUT);
-      await session.sendText("/usage");
+      await openProviderUsage(session);
       const pane = await session.waitForText("AI Gateway error", TIMEOUT);
       expect(pane).toMatch(/today\s+\$0\.5000\s+2\s/);
       expect(pane).toMatch(/7d\s+\$10\.00\s+5\s/);
@@ -1200,13 +1230,15 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
 
       session = await TmuxSession.create({ env });
       await session.waitForComposer(TIMEOUT);
-      await session.sendText("/usage");
+      await openProviderUsage(session);
 
       // Day 1: uncached in-memory 7d arrives while month fails; switch to [7d] tab so model rows show.
       await session.waitForPane(
         (pane) => monthCalls >= 1 && pane.includes("AI Gateway error") && /7d\s+\$11\.00/.test(pane),
         TIMEOUT,
       );
+      await session.sendKeys("Tab");
+      await session.waitForText("[session]", TIMEOUT);
       await session.sendKeys("Tab");
       await session.waitForText("[today]", TIMEOUT);
       await session.sendKeys("Tab");
@@ -1328,12 +1360,14 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
 
       session = await TmuxSession.create({ env });
       await session.waitForComposer(TIMEOUT);
-      await session.sendText("/usage");
+      await openProviderUsage(session);
 
       await session.waitForPane(
         (pane) => monthCalls >= 1 && pane.includes("AI Gateway error") && /7d\s+\$11\.00/.test(pane),
         TIMEOUT,
       );
+      await session.sendKeys("Tab");
+      await session.waitForText("[session]", TIMEOUT);
       await session.sendKeys("Tab");
       await session.waitForText("[today]", TIMEOUT);
       await session.sendKeys("Tab");
@@ -1394,11 +1428,12 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       await session.sendLiteralText("keep draft");
       await session.waitForText("┃ keep draft", TIMEOUT);
       await session.sendHexBytes(["06"]);
-      await session.waitForText("Usage 2  today  7d  [month]", TIMEOUT);
+      await selectLastProviderTab(session);
+      await session.waitForText("Usage 2  session  today  7d  [month]", TIMEOUT);
 
       await session.sendHexBytes(["04"]);
       const closed = await session.waitForPane(
-        (pane) => !pane.includes("Usage 2  today") && pane.includes("┃ keep draft"),
+        (pane) => !pane.includes("Usage 2  session  today") && pane.includes("┃ keep draft"),
         5_000,
       );
       expect(closed).toContain("┃ keep draft");
@@ -1466,7 +1501,7 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
 
       session = await TmuxSession.create({ env });
       await session.waitForComposer(TIMEOUT);
-      await session.sendText("/usage");
+      await openProviderUsage(session);
       const day2Pane = await session.waitForPane(
         (pane) => monthCalls >= 1 && pane.includes("provider/month-d2") && !pane.includes("updating"),
         TIMEOUT,
@@ -1487,6 +1522,8 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       expect(day1Pane).not.toContain("$40.50");
       expect(day1Pane).not.toContain("$40.00");
 
+      await session.sendKeys("Tab");
+      await session.waitForText("[session]", TIMEOUT);
       await session.sendKeys("Tab");
       await session.waitForText("[today]", TIMEOUT);
       await session.sendKeys("Tab");
@@ -1542,7 +1579,7 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
 
       session = await TmuxSession.create({ env: baseEnv });
       await session.waitForComposer(TIMEOUT);
-      await session.sendText("/usage");
+      await openProviderUsage(session);
       await session.waitForPane(
         (pane) => pane.includes("AI Gateway error") && !pane.includes("updating"),
         TIMEOUT,
@@ -1568,7 +1605,7 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
 
       // Reopen /usage in the Day 1 process while Day 1 gateway still fails: first reopen must not flash Day 2.
       allowDay2 = false;
-      await session.sendText("/usage");
+      await openProviderUsage(session);
       const reopened = await session.waitForPane(
         (pane) =>
           (pane.includes("(press ctrl+r to retry)") || pane.includes("period")) &&
@@ -1636,7 +1673,7 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
 
       session = await TmuxSession.create({ env });
       await session.waitForComposer(TIMEOUT);
-      await session.sendText("/usage");
+      await openProviderUsage(session);
       const day2Pane = await session.waitForPane(
         (pane) => pane.includes("provider/month-d2") && !pane.includes("updating"),
         TIMEOUT,

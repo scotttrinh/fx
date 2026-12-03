@@ -1034,12 +1034,6 @@ pub fn Handlers(comptime App: type) type {
             try installUsageSnapshot(app);
         }
 
-        /// Tab and ←→: lists `period` in the model table; never fetches.
-        pub fn refreshUsageMenu(app: *App, period: usage.Period) !void {
-            if (comptime !@hasField(App, "usage_dashboard")) return;
-            if (app.input_runtime.usage_menu.setPeriod(period)) app.shell.render_requests.request(.footer);
-        }
-
         /// `ctrl+r`: fetches unless a fetch is already running, then redraws.
         pub fn reloadUsageMenu(app: *App, period: usage.Period) !void {
             if (comptime !@hasField(App, "usage_dashboard")) return;

@@ -338,6 +338,8 @@ async function perform(env: Env, action: Action, s: State, t: State, procs: Reco
       return;
     case "Open": {
       await session.sendText("/usage");
+      await session.waitForText("[session]", TIMEOUT_MS);
+      await session.sendKeys("BTab");
       const shown = await until(async () => (await session.capturePane()).includes("API key (AI_GATEWAY_API_KEY)"));
       if (!shown) throw new Divergence(`${action.p}: /usage did not open`);
       const f = fetchOf(s, action.p) === null ? fetchOf(t, action.p) : null;

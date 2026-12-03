@@ -4,7 +4,6 @@ const testing_allocator = @import("../shared/testing_allocator.zig");
 const ctrl_o_byte: u8 = 15;
 const ctrl_p_byte: u8 = 16;
 const ctrl_r_byte: u8 = 18;
-const ctrl_s_byte: u8 = 19;
 const ctrl_t_byte: u8 = 20;
 const ctrl_v_byte: u8 = 22;
 const ctrl_d_byte: u8 = 4;
@@ -1400,7 +1399,7 @@ pub fn Runtime(comptime App: type) type {
                 app.input_runtime.edit_state.input.items.len == 0 and
                 (resolved == .cursor_left or resolved == .cursor_right))
             {
-                if (try cycleUsageMenuPeriod(app, if (resolved == .cursor_left) -1 else 1)) {
+                if (cycleUsageMenuTab(app, if (resolved == .cursor_left) -1 else 1)) {
                     app.shell.render_requests.request(.footer);
                 }
                 return .done;
@@ -1490,7 +1489,7 @@ pub fn Runtime(comptime App: type) type {
                         app.shell.render_requests.request(.footer);
                     } else if (cycleModelMenuProvider(app, -1) or cycleSkillsMenuSource(app, -1)) {
                         app.shell.render_requests.request(.footer);
-                    } else if (try cycleUsageMenuPeriod(app, -1)) {
+                    } else if (cycleUsageMenuTab(app, -1)) {
                         app.shell.render_requests.request(.footer);
                     } else if (forkMenuActive(screen_agent)) {
                         debug_trace.logf("input", "shift+tab ignored reason=fork_menu_active", .{});
@@ -1849,7 +1848,7 @@ pub fn Runtime(comptime App: type) type {
                         app.shell.render_requests.request(.footer);
                     } else if (cycleModelMenuProvider(app, 1) or cycleSkillsMenuSource(app, 1)) {
                         app.shell.render_requests.request(.footer);
-                    } else if (try cycleUsageMenuPeriod(app, 1)) {
+                    } else if (cycleUsageMenuTab(app, 1)) {
                         app.shell.render_requests.request(.footer);
                     } else if (app.input_runtime.effort_menu.active) {
                         // The open `/effort` and `/mcp` menus own Tab, as the
@@ -1935,12 +1934,6 @@ pub fn Runtime(comptime App: type) type {
                         debug_trace.logf("input", "wait card dropped key byte=0x{x} reason=card_holds_keys", .{byte});
                     } else if ((comptime runtime_profile.allows(App, .profile_usage)) and usageMenuActive(app)) {
                         try reloadUsageMenu(app, app.input_runtime.usage_menu.period);
-                    }
-                },
-                ctrl_s_byte => {
-                    if (usageMenuActive(app) and !waitCardHoldsKeys(app, agent)) {
-                        app.input_runtime.usage_menu.toggleSessionView();
-                        app.shell.render_requests.request(.footer);
                     }
                 },
                 ctrl_v_byte => {
@@ -3244,13 +3237,9 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
-        fn cycleUsageMenuPeriod(app: *App, delta: i32) !bool {
+        fn cycleUsageMenuTab(app: *App, delta: i32) bool {
             if (!usageMenuActive(app)) return false;
-            const current = app.input_runtime.usage_menu.period;
-            const next = if (delta < 0) current.previous() else current.next();
-            if (next != current) {
-                try refreshUsageMenu(app, next);
-            }
+            _ = app.input_runtime.usage_menu.cycleTab(delta);
             return true;
         }
 
@@ -3282,21 +3271,10 @@ pub fn Runtime(comptime App: type) type {
             app.shell.render_requests.request(.footer);
         }
 
-        fn refreshUsageMenu(app: *App, scope: usage.Period) !void {
-            if (comptime !runtime_profile.allows(App, .profile_usage)) return;
-            if (comptime @hasDecl(App, "refreshUsageMenu")) {
-                try app.refreshUsageMenu(scope);
-            } else {
-                try app_commands.Handlers(App).refreshUsageMenu(app, scope);
-            }
-        }
-
         fn reloadUsageMenu(app: *App, scope: usage.Period) !void {
             if (comptime !runtime_profile.allows(App, .profile_usage)) return;
             if (comptime @hasDecl(App, "reloadUsageMenu")) {
                 try app.reloadUsageMenu(scope);
-            } else if (comptime @hasDecl(App, "refreshUsageMenu")) {
-                try app.refreshUsageMenu(scope);
             } else {
                 try app_commands.Handlers(App).reloadUsageMenu(app, scope);
             }
@@ -4850,13 +4828,6 @@ const RoutingFakeApp = struct {
         return self.file_completions_depend_on_index;
     }
 
-    pub fn refreshUsageMenu(
-        self: *RoutingFakeApp,
-        period: usage.Period,
-    ) !void {
-        self.input_runtime.usage_menu.period = period;
-    }
-
     pub fn reloadUsageMenu(
         self: *RoutingFakeApp,
         _: usage.Period,
@@ -6365,8 +6336,13 @@ test "app_input_runtime Tab cycles usage periods in both directions" {
     app.input_runtime.usage_menu.period = .month;
 
     try Runtime(RoutingFakeApp).handleByte(&app, '\t', RoutingFakeApp.input_byte_limit, 100);
+    try std.testing.expect(app.input_runtime.usage_menu.needsSessionRead());
+    try Runtime(RoutingFakeApp).handleByte(&app, '\t', RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqual(usage.Period.today, app.input_runtime.usage_menu.period);
+    try std.testing.expect(app.input_runtime.usage_menu.session_view == null);
 
+    try feedRoutingBytes(&app, "\x1b[Z");
+    try std.testing.expect(app.input_runtime.usage_menu.needsSessionRead());
     try feedRoutingBytes(&app, "\x1b[Z");
     try std.testing.expectEqual(usage.Period.month, app.input_runtime.usage_menu.period);
 }
@@ -9630,6 +9606,7 @@ test "FXC-1930: Esc on a /usage detail with a query goes back to the filtered ta
         try makeUsageTestSnapshot(alloc, &.{ "anthropic/claude-opus-4-6", "openai/gpt-5" }),
         1,
     );
+    try feedRoutingBytes(&app, "\x1b[Z");
     try feedRoutingBytes(&app, "gpt");
     try std.testing.expect(app.input_runtime.usage_menu.openDetail(app.input_runtime.edit_state.input.items));
 
@@ -9684,6 +9661,7 @@ test "B1828 U1: Ctrl+C clears /usage search and keeps selected model" {
         try makeUsageTestSnapshot(alloc, &.{ "anthropic/claude-opus-4-6", "openai/gpt-5" }),
         1,
     );
+    try feedRoutingBytes(&app, "\x1b[Z");
     try feedRoutingBytes(&app, "gpt");
     try std.testing.expectEqualStrings(
         "openai/gpt-5",
@@ -9709,6 +9687,7 @@ test "B1828 U2: Ctrl+C clears /usage search and keeps detail view on selected mo
         try makeUsageTestSnapshot(alloc, &.{ "anthropic/claude-opus-4-6", "openai/gpt-5" }),
         1,
     );
+    try feedRoutingBytes(&app, "\x1b[Z");
     try feedRoutingBytes(&app, "gpt");
     try std.testing.expect(app.input_runtime.usage_menu.openDetail(app.input_runtime.edit_state.input.items));
     try std.testing.expect(app.input_runtime.usage_menu.detail);
@@ -10348,6 +10327,7 @@ test "Ctrl+C on an empty /usage detail view closes /usage without arming exit" {
         try makeUsageTestSnapshot(alloc, &.{ "anthropic/claude-opus-4-6", "openai/gpt-5" }),
         1,
     );
+    try feedRoutingBytes(&app, "\x1b[Z");
     try std.testing.expect(app.input_runtime.usage_menu.openDetail(""));
 
     try Runtime(RoutingFakeApp).handleByte(&app, 3, RoutingFakeApp.input_byte_limit, 100);

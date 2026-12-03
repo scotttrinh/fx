@@ -3348,11 +3348,11 @@ describe.skipIf(SKIP)("tui: resize", () => {
       label: "usage",
       width: 120,
       height: 36,
-      surfaceMarker: "not signed in to AI Gateway",
+      surfaceMarker: "This session",
       editedInput: "x",
       async openSurface(active) {
         await active.sendText("/usage");
-        await active.waitForText("not signed in to AI Gateway", TIMEOUT);
+        await active.waitForText("This session", TIMEOUT);
         await active.resizeWindow(60, 12, 500);
       },
     },

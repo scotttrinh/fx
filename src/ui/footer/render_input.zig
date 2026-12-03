@@ -318,6 +318,7 @@ pub fn statuslineMenuProjection(
 }
 
 pub const UsageMenuProjection = usage_presentation.Projection;
+pub const usageHasTabs = usage_presentation.hasTabs;
 pub const usageShowsTables = usage_presentation.showsTables;
 pub const usageIsPlan = usage_presentation.isPlan;
 pub const usageCodexHasPeriods = usage_presentation.codexHasPeriods;

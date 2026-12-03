@@ -93,6 +93,52 @@ pub fn filteredCodexShares(
     return buf[0..count];
 }
 
+pub const Tab = enum {
+    today,
+    days_7,
+    month,
+    provider,
+    session,
+
+    pub fn label(self: Tab) []const u8 {
+        return if (self.period()) |p| p.label() else @tagName(self);
+    }
+
+    fn period(self: Tab) ?usage.Period {
+        return switch (self) {
+            .today => .today,
+            .days_7 => .days_7,
+            .month => .month,
+            .provider, .session => null,
+        };
+    }
+};
+
+pub const session_tab_available = !builtin.single_threaded;
+
+pub fn tabsFor(snapshot: ?*const usage.Snapshot) []const Tab {
+    const has_periods = if (snapshot) |s|
+        s.status != .unavailable and switch (s.scope orelse .member) {
+            .codex => s.codexBreakdown() != null,
+            .grok => false,
+            else => true,
+        }
+    else
+        true;
+    return if (has_periods)
+        (if (session_tab_available) &.{ .session, .today, .days_7, .month } else &.{ .today, .days_7, .month })
+    else
+        (if (session_tab_available) &.{ .session, .provider } else &.{.provider});
+}
+
+pub fn activeTab(tabs: []const Tab, period: usage.Period, session: bool) Tab {
+    if (session) return .session;
+    for (tabs) |tab| {
+        if (tab == .provider or tab.period() == period) return tab;
+    }
+    unreachable;
+}
+
 pub const SessionView = union(enum) {
     loading,
     unavailable,
@@ -162,6 +208,7 @@ pub const State = struct {
         if (self.snapshot) |*old| old.deinit();
         self.* = .{
             .active = true,
+            .session_view = if (session_tab_available) .loading else null,
             .session_read = self.session_read,
             .period = self.period,
             .snapshot = snapshot,
@@ -202,12 +249,20 @@ pub const State = struct {
         self.session_read = null;
     }
 
-    pub fn toggleSessionView(self: *State) void {
-        if (self.session_view == null) {
+    pub fn cycleTab(self: *State, delta: i32) bool {
+        if (!self.active or self.detail or delta == 0) return false;
+        const tabs = tabsFor(if (self.snapshot) |*snapshot| snapshot else null);
+        if (tabs.len < 2) return false;
+        const active = activeTab(tabs, self.period, self.session_view != null);
+        const index = std.mem.findScalar(Tab, tabs, active) orelse unreachable;
+        const next = tabs[if (delta < 0) (index + tabs.len - 1) % tabs.len else (index + 1) % tabs.len];
+        if (next == .session) {
             self.session_view = .loading;
         } else {
             self.leaveSessionView();
+            if (next.period()) |period| _ = self.setPeriod(period);
         }
+        return true;
     }
 
     fn leaveSessionView(self: *State) void {
@@ -404,6 +459,7 @@ test "a refresh keeps the selected model by name" {
     var state: State = .{};
     defer state.close();
     state.open(try testSnapshot(&.{ "a", "b", "c" }), 1);
+    try std.testing.expect(state.cycleTab(-1));
     try std.testing.expectEqual(usage.Period.month, state.period);
     try std.testing.expect(state.moveModel(1, 5, ""));
     try std.testing.expect(state.openDetail(""));
@@ -417,6 +473,7 @@ test "a refresh keeps the selected model by name" {
 
     // Filtered refresh keeps the selected model by name under query "op" and drops detail when it leaves.
     state.open(try testSnapshot(&.{ "anthropic/claude-opus-4-6", "openai/gpt-5", "anthropic/claude-sonnet-4-5" }), 4);
+    try std.testing.expect(state.cycleTab(-1));
     try std.testing.expect(state.moveModel(1, 5, "op"));
     try std.testing.expect(state.openDetail("op"));
     state.replace(try testSnapshot(&.{ "anthropic/claude-opus-4-6", "anthropic/claude-sonnet-4-5", "openai/gpt-5" }), 5, "op");
@@ -431,6 +488,7 @@ test "Tab changes the listed period only from the table" {
     var state: State = .{};
     defer state.close();
     state.open(try testSnapshot(&.{ "a", "b" }), 1);
+    try std.testing.expect(state.cycleTab(-1));
     _ = state.moveModel(1, 5, "");
     try std.testing.expect(state.setPeriod(.today));
     try std.testing.expectEqual(@as(usize, 0), state.selected_model);
@@ -442,6 +500,7 @@ test "Tab changes the listed period only from the table" {
     state.close();
     // The period survives closing and reopening.
     state.open(try testSnapshot(&.{"a"}), 2);
+    try std.testing.expect(state.needsSessionRead());
     try std.testing.expectEqual(usage.Period.today, state.period);
 }
 
@@ -463,6 +522,7 @@ test "the Codex model list scrolls with ↑↓ and keeps its place on refresh" {
     var state: State = .{};
     defer state.close();
     state.open(try codexTestSnapshot(), 1);
+    try std.testing.expect(state.cycleTab(-1));
     // Three of five rows fit: the window moves down twice, then stops.
     try std.testing.expect(state.moveModel(1, 3, ""));
     try std.testing.expect(state.moveModel(1, 3, ""));
@@ -484,6 +544,7 @@ test "selection stays inside the visible model rows" {
     var state: State = .{};
     defer state.close();
     state.open(try testSnapshot(&.{ "a", "b", "c", "d" }), 1);
+    try std.testing.expect(state.cycleTab(-1));
     _ = state.moveModel(1, 2, "");
     _ = state.moveModel(1, 2, "");
     try std.testing.expectEqual(@as(usize, 2), state.selected_model);
@@ -499,6 +560,7 @@ test "fuzzy filter covers AI Gateway models, Codex models, and Grok products and
     var state: State = .{};
     defer state.close();
     state.open(try testSnapshot(&.{ "anthropic/claude-opus-4-6", "openai/gpt-5", "anthropic/claude-sonnet-4-5" }), 1);
+    try std.testing.expect(state.cycleTab(-1));
     try std.testing.expectEqual(@as(usize, 3), state.filteredModelCount("op"));
     try std.testing.expectEqualStrings("anthropic/claude-opus-4-6", state.selectedModelName("op").?);
     try std.testing.expect(state.moveModel(1, 5, "op"));

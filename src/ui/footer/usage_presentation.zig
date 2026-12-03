@@ -37,6 +37,7 @@ pub const Projection = struct {
 
 const Line = union(enum) {
     heading,
+    heading_tabs,
     blank,
     /// One line of guidance when there is nothing to tabulate.
     message,
@@ -176,7 +177,7 @@ fn sessionTokenRowCount(view: usage_menu.SessionView) usize {
 }
 
 pub fn desiredRowCount(p: Projection) usize {
-    if (p.session_view) |view| return 1 + sessionTokenRowCount(view);
+    if (p.session_view) |view| return 2 + sessionTokenRowCount(view);
     if (messageOnly(p)) return 3;
     if (isCodex(p)) return codexRows(p, codexSections(p, max_lines));
     if (isGrok(p)) return grokRows(grokSections(p, max_lines));
@@ -207,7 +208,7 @@ fn layout(p: Projection, visible_rows: usize, buf: *[max_lines]Line) []const Lin
         }
     }.f;
     push(buf, &n, .heading);
-    push(buf, &n, .blank);
+    push(buf, &n, if (usage_menu.session_tab_available and !p.detail) .heading_tabs else .blank);
     if (messageOnly(p)) {
         push(buf, &n, .message);
         return buf[0..n];
@@ -312,16 +313,17 @@ fn layout(p: Projection, visible_rows: usize, buf: *[max_lines]Line) []const Lin
     return buf[0..n];
 }
 
-fn composeSessionRow(alloc: Allocator, view: usage_menu.SessionView, row_index: u16, width: u16) !std.ArrayList(u8) {
-    if (row_index == 0) return row_text.composeTextRow(alloc, "This session (includes subagents)", width, ui_render.selected_completion_style, 0);
-    if (row_index > sessionTokenRowCount(view)) return .empty;
+fn composeSessionRow(alloc: Allocator, p: Projection, view: usage_menu.SessionView, row_index: u16, width: u16) !std.ArrayList(u8) {
+    if (row_index == 0) return composeTabsRow(alloc, p, "Usage", width);
+    if (row_index == 1) return row_text.composeTextRow(alloc, "This session (includes subagents)", width, ui_render.selected_completion_style, 0);
+    if (row_index - 1 > sessionTokenRowCount(view)) return .empty;
     var buf: [64]u8 = undefined;
     const text = switch (view) {
         .loading => "Reading session usage…",
         .unavailable => "Session usage is unavailable in this host",
         .failed => "Could not read session usage. Press Ctrl+R to retry.",
         .ready => |tokens| ready: {
-            var index = row_index;
+            var index = row_index - 1;
             inline for (session_token_rows) |row| {
                 if (@field(tokens, row[0])) |count| {
                     index -= 1;
@@ -337,7 +339,7 @@ fn composeSessionRow(alloc: Allocator, view: usage_menu.SessionView, row_index: 
 pub fn composeRow(alloc: Allocator, p: Projection, row_index: u16, visible_rows: u16, width: u16) !std.ArrayList(u8) {
     if (p.session_view) |view| {
         if (row_index >= visible_rows) return .empty;
-        return composeSessionRow(alloc, view, row_index, width);
+        return composeSessionRow(alloc, p, view, row_index, width);
     }
     var buf: [max_lines]Line = undefined;
     const lines = layout(p, visible_rows, &buf);
@@ -345,6 +347,7 @@ pub fn composeRow(alloc: Allocator, p: Projection, row_index: u16, visible_rows:
     const limit: usize = width;
     return switch (lines[row_index]) {
         .heading => composeHeading(alloc, p, limit),
+        .heading_tabs => composeExtraTabsRow(alloc, p, width),
         .blank => .empty,
         .message => composeMessage(alloc, p, limit),
         .period_header => composeCells(alloc, &period_header, .header, "", limit),
@@ -464,10 +467,8 @@ fn safeText(buf: []u8, text: []const u8) []const u8 {
 
 // ---------------------------------------------------------------- heading
 
-fn headingShowsCatalogTabs(p: Projection) bool {
-    if (messageOnly(p) or p.detail) return false;
-    if (isCodex(p)) return codexHasPeriods(p);
-    return !isGrok(p);
+pub fn hasTabs(p: Projection) bool {
+    return !p.detail and usage_menu.tabsFor(p.snapshot).len > 1;
 }
 
 fn headingListCount(p: Projection) ?usize {
@@ -490,15 +491,15 @@ fn appendStyled(alloc: Allocator, row: *std.ArrayList(u8), style: []const u8, te
     try row.appendSlice(alloc, ui_render.reset_style);
 }
 
-fn appendHeadingTabs(alloc: Allocator, row: *std.ArrayList(u8), active_period: Period, compact_only: bool) !void {
-    for (Period.all) |period| {
-        const active = period == active_period;
+fn appendHeadingTabs(alloc: Allocator, row: *std.ArrayList(u8), tabs: []const usage_menu.Tab, selected: usage_menu.Tab, compact_only: bool) !void {
+    for (tabs) |tab| {
+        const active = tab == selected;
         if (compact_only and !active) continue;
         const style = if (active) ui_render.selected_completion_style else ui_render.dim_style;
         try row.appendSlice(alloc, "  ");
         try row.appendSlice(alloc, style);
         if (active) try row.append(alloc, '[');
-        try row.appendSlice(alloc, period.label());
+        try row.appendSlice(alloc, tab.label());
         if (active) try row.append(alloc, ']');
         try row.appendSlice(alloc, ui_render.reset_style);
     }
@@ -541,20 +542,43 @@ fn tryFitHeadingRight(left_width: usize, account_width: usize, status_width: usi
     return null;
 }
 
-fn appendHeadingLeft(alloc: Allocator, out: *std.ArrayList(u8), title: []const u8, show_tabs: bool, period: Period, compact_only: bool) !void {
-    try appendStyled(alloc, out, ui_render.selected_completion_style, title);
-    if (show_tabs) try appendHeadingTabs(alloc, out, period, compact_only);
-}
-
-fn headingLeftWidth(title: []const u8, show_tabs: bool, active_period: Period, compact_only: bool) usize {
+fn headingLeftWidth(title: []const u8, tabs: []const usage_menu.Tab, selected: usage_menu.Tab, compact_only: bool) usize {
     var width = title.len;
-    if (!show_tabs) return width;
-    for (Period.all) |period| {
-        const active = period == active_period;
+    for (tabs) |tab| {
+        const active = tab == selected;
         if (compact_only and !active) continue;
-        width += 2 + period.label().len + if (active) @as(usize, 2) else 0;
+        width += 2 + tab.label().len + if (active) @as(usize, 2) else 0;
     }
     return width;
+}
+
+fn composeTabsRow(alloc: Allocator, p: Projection, title: []const u8, width: u16) !std.ArrayList(u8) {
+    const tabs = usage_menu.tabsFor(p.snapshot);
+    const selected = usage_menu.activeTab(tabs, p.period, p.session_view != null);
+    const compact_only = headingLeftWidth(title, tabs, selected, false) > width;
+    if (headingLeftWidth(title, tabs, selected, compact_only) > width) {
+        return row_text.composeTextRow(alloc, if (title.len == 0) selected.label() else title, width, ui_render.selected_completion_style, 0);
+    }
+    var row: std.ArrayList(u8) = .empty;
+    errdefer row.deinit(alloc);
+    if (title.len > 0) try appendStyled(alloc, &row, ui_render.selected_completion_style, title);
+    try appendHeadingTabs(alloc, &row, tabs, selected, compact_only);
+    return row;
+}
+
+fn composeExtraTabsRow(alloc: Allocator, p: Projection, width: u16) !std.ArrayList(u8) {
+    if (headingListCount(p)) |count| {
+        const tabs = usage_menu.tabsFor(p.snapshot);
+        const selected = usage_menu.activeTab(tabs, p.period, false);
+        const tabs_width = headingLeftWidth("", tabs, selected, false);
+        if (tabs_width > width) return .empty;
+        var title_buf: [32]u8 = undefined;
+        const title = try std.mem.print(&title_buf, "Usage {d}", .{count});
+        var status_buf: [96]u8 = undefined;
+        const status_width = display_width.visibleWidth(headingStatus(&status_buf, p));
+        if (tryFitHeadingRight(title.len + tabs_width, 0, status_width, width) != null) return .empty;
+    }
+    return composeTabsRow(alloc, p, "", width);
 }
 
 /// `Usage <count>` with period tabs on the left and `<account> · <status>`
@@ -568,7 +592,9 @@ fn composeHeading(alloc: Allocator, p: Projection, limit: usize) !std.ArrayList(
     const status_width = display_width.visibleWidth(status);
 
     if (headingListCount(p)) |count| {
-        const show_tabs = headingShowsCatalogTabs(p);
+        const all_tabs = usage_menu.tabsFor(p.snapshot);
+        const selected = usage_menu.activeTab(all_tabs, p.period, false);
+        const tabs = if (all_tabs.len > 1) all_tabs else &.{};
         var account_buf: [256]u8 = undefined;
         const account = headingSourceText(&account_buf, p);
         const account_width = display_width.visibleWidth(account);
@@ -581,9 +607,9 @@ fn composeHeading(alloc: Allocator, p: Projection, limit: usize) !std.ArrayList(
         var right_plan: ?HeadingRightPlan = null;
 
         for ([_]bool{ false, true }) |compact_only| {
-            if (compact_only and !show_tabs) break;
+            if (compact_only and tabs.len == 0) break;
             chosen_compact = compact_only;
-            left_width = headingLeftWidth(title, show_tabs, p.period, compact_only);
+            left_width = headingLeftWidth(title, tabs, selected, compact_only);
             if (tryFitHeadingRight(left_width, account_width, status_width, limit)) |plan| {
                 right_plan = plan;
                 break;
@@ -594,7 +620,8 @@ fn composeHeading(alloc: Allocator, p: Projection, limit: usize) !std.ArrayList(
         }
 
         if (right_plan) |plan| {
-            try appendHeadingLeft(alloc, &row, title, show_tabs, p.period, chosen_compact);
+            try appendStyled(alloc, &row, ui_render.selected_completion_style, title);
+            try appendHeadingTabs(alloc, &row, tabs, selected, chosen_compact);
             const shown_account = if (plan.account_room > 0) @min(account_width, plan.account_room) else 0;
             const sep_width: usize = if (plan.account_room > 0 and plan.show_status) 3 else 0;
             const right_width = shown_account + sep_width + (if (plan.show_status) status_width else 0);
@@ -2049,8 +2076,8 @@ test "the df view lines its numbers up under the headers at every width" {
         var screen = try draw(p, width, 40);
         defer screen.deinit();
         // Catalog header on the left, the freshness in the right corner.
-        if (width >= 43) {
-            try testing.expect(std.mem.startsWith(u8, screen.row(0), "Usage 5  today  7d  [month]"));
+        if (width >= 56) {
+            try testing.expect(std.mem.startsWith(u8, screen.row(0), "Usage 5  session  today  7d  [month]"));
         } else {
             try testing.expect(std.mem.startsWith(u8, screen.row(0), "Usage 5  [month]"));
         }
@@ -2457,8 +2484,8 @@ test "the Codex view lines up under its headers at every width" {
         defer screen.deinit();
         try testing.expectEqual(@as(usize, 30), screen.count);
         // The catalog header shows model count and period tabs; narrow drops inactive tabs before status.
-        if (width >= 43) {
-            try testing.expect(std.mem.startsWith(u8, screen.row(0), "Usage 9  today  7d  [month]"));
+        if (width >= 56) {
+            try testing.expect(std.mem.startsWith(u8, screen.row(0), "Usage 9  session  today  7d  [month]"));
         } else {
             try testing.expect(std.mem.startsWith(u8, screen.row(0), "Usage 9  [month]"));
         }
@@ -2795,7 +2822,7 @@ test "the usage dashboard matches the catalog header, period tabs, selection sty
     var at_80 = try draw(p, 80, 40);
     defer at_80.deinit();
     try testing.expectEqualStrings(
-        "Usage 14  today  7d  [month]  acme-design-tools-platform (fx l… · updated 2m ago",
+        "Usage 14  session  today  7d  [month]  acme-design-tools-platf… · updated 2m ago",
         at_80.row(0),
     );
     try testing.expectEqualStrings("period        spent  requests  tokens", at_80.row(2));
@@ -2807,7 +2834,7 @@ test "the usage dashboard matches the catalog header, period tabs, selection sty
     var at_50 = try draw(p, 50, 40);
     defer at_50.deinit();
     try testing.expectEqualStrings(
-        "Usage 14  today  7d  [month]        updated 2m ago",
+        "Usage 14  [month]  acme-design-t… · updated 2m ago",
         at_50.row(0),
     );
     try testing.expectEqualStrings("  model                            spent  requests", at_50.row(7));
@@ -2837,7 +2864,7 @@ test "the usage dashboard matches the catalog header, period tabs, selection sty
     var filtered_80 = try draw(filtered_proj, 80, 40);
     defer filtered_80.deinit();
     try testing.expectEqualStrings(
-        "Usage 4  today  7d  [month]  acme-design-tools-platform (fx lo… · updated 2m ago",
+        "Usage 4  session  today  7d  [month]  acme-design-tools-platfo… · updated 2m ago",
         filtered_80.row(0),
     );
     try testing.expectEqualStrings("period        spent  requests  tokens", filtered_80.row(2));
@@ -2851,7 +2878,7 @@ test "the usage dashboard matches the catalog header, period tabs, selection sty
     var filtered_50 = try draw(filtered_proj, 50, 40);
     defer filtered_50.deinit();
     try testing.expectEqualStrings(
-        "Usage 4  today  7d  [month]         updated 2m ago",
+        "Usage 4  [month]  acme-design-to… · updated 2m ago",
         filtered_50.row(0),
     );
     try testing.expectEqualStrings("  model                            spent  requests", filtered_50.row(7));
@@ -2864,7 +2891,7 @@ test "the usage dashboard matches the catalog header, period tabs, selection sty
     var empty_match = try draw(.{ .active = true, .query = "zzz", .snapshot = &snapshot }, 80, 40);
     defer empty_match.deinit();
     try testing.expectEqualStrings(
-        "Usage 0  today  7d  [month]  acme-design-tools-platform (fx lo… · updated 2m ago",
+        "Usage 0  session  today  7d  [month]  acme-design-tools-platfo… · updated 2m ago",
         empty_match.row(0),
     );
     try testing.expectEqualStrings("  No matching models", empty_match.row(8));
@@ -2873,19 +2900,19 @@ test "the usage dashboard matches the catalog header, period tabs, selection sty
     var hint_80 = try input_presentation.composeUsageMenuHintRow(alloc, 80, false, p);
     defer hint_80.deinit(alloc);
     try testing.expect(std.mem.startsWith(u8, hint_80.items, ui_render.dim_style));
-    try testing.expect(std.mem.find(u8, hint_80.items, "↑↓ navigate  tab period  enter detail  ctrl+s session  ctrl+r refresh  esc close") != null);
+    try testing.expect(std.mem.find(u8, hint_80.items, "↑↓ navigate     tab period     enter detail     ctrl+r refresh     esc close") != null);
 
     var hint_50 = try input_presentation.composeUsageMenuHintRow(alloc, 50, false, p);
     defer hint_50.deinit(alloc);
     try testing.expect(std.mem.startsWith(u8, hint_50.items, ui_render.dim_style));
-    try testing.expect(std.mem.find(u8, hint_50.items, "↑↓  tab period  enter  ctrl+s  ctrl+r  esc") != null);
+    try testing.expect(std.mem.find(u8, hint_50.items, "↑↓ move  tab period  enter detail  ctrl+r  esc") != null);
 
     // Codex and Grok filterable lists also filter and show "No matching models" when empty.
     var codex_snap = try codexSnapshot(.ready, test_business);
     defer codex_snap.deinit();
     var codex_filtered = try draw(.{ .active = true, .query = "luna", .snapshot = &codex_snap }, 80, 40);
     defer codex_filtered.deinit();
-    try testing.expect(std.mem.startsWith(u8, codex_filtered.row(0), "Usage 3  today  7d  [month]"));
+    try testing.expect(std.mem.startsWith(u8, codex_filtered.row(0), "Usage 3  session  today  7d  [month]"));
     try testing.expect(std.mem.startsWith(u8, codex_filtered.row(9), "gpt-5.6-luna"));
     var codex_empty = try draw(.{ .active = true, .query = "zzz", .snapshot = &codex_snap }, 80, 40);
     defer codex_empty.deinit();
@@ -2921,24 +2948,24 @@ test "header shows account before freshness at 80 cols, ellipsizes or drops it b
     var gw_80 = try draw(gw_proj, 80, 40);
     defer gw_80.deinit();
     try testing.expectEqualStrings(
-        "Usage 14  today  7d  [month]     API key (AI_GATEWAY_API_KEY) · updated just now",
+        "Usage 14  session  today  7d  [month]  API key (AI_GATEWAY_A… · updated just now",
         gw_80.row(0),
     );
     var gw_80_raw = try composeRow(alloc, gw_proj, 0, 40, 80);
     defer gw_80_raw.deinit(alloc);
     var dim_buf: [128]u8 = undefined;
-    try testing.expect(std.mem.find(u8, gw_80_raw.items, try std.mem.print(&dim_buf, "{s}API key (AI_GATEWAY_API_KEY) · ", .{ui_render.dim_style})) != null);
+    try testing.expect(std.mem.find(u8, gw_80_raw.items, try std.mem.print(&dim_buf, "{s}API key (AI_GATEWAY_A… · ", .{ui_render.dim_style})) != null);
 
-    var gw_65 = try draw(gw_proj, 65, 40);
-    defer gw_65.deinit();
-    try testing.expect(std.mem.startsWith(u8, gw_65.row(0), "Usage 14  today  7d  [month]"));
-    try testing.expect(std.mem.endsWith(u8, gw_65.row(0), " · updated just now"));
-    try testing.expect(std.mem.find(u8, gw_65.row(0), "…") != null);
+    var gw_66 = try draw(gw_proj, 66, 40);
+    defer gw_66.deinit();
+    try testing.expect(std.mem.startsWith(u8, gw_66.row(0), "Usage 14  session  today  7d  [month]"));
+    try testing.expect(std.mem.endsWith(u8, gw_66.row(0), " · updated just now"));
+    try testing.expect(std.mem.find(u8, gw_66.row(0), "…") != null);
 
     var gw_50 = try draw(gw_proj, 50, 40);
     defer gw_50.deinit();
     try testing.expectEqualStrings(
-        "Usage 14  today  7d  [month]      updated just now",
+        "Usage 14  [month]  API key (AI… · updated just now",
         gw_50.row(0),
     );
 
@@ -2955,7 +2982,7 @@ test "header shows account before freshness at 80 cols, ellipsizes or drops it b
     var cx_80 = try draw(cx_proj, 80, 40);
     defer cx_80.deinit();
     try testing.expectEqualStrings(
-        "Usage 9  today  7d  [month]           codex (ChatGPT), samdoe · updated just now",
+        "Usage 9  session  today  7d  [month]  codex (ChatGPT), samdoe · updated just now",
         cx_80.row(0),
     );
     var cx_80_raw = try composeRow(alloc, cx_proj, 0, 40, 80);
@@ -2965,7 +2992,7 @@ test "header shows account before freshness at 80 cols, ellipsizes or drops it b
     var cx_50 = try draw(cx_proj, 50, 40);
     defer cx_50.deinit();
     try testing.expectEqualStrings(
-        "Usage 9  today  7d  [month]       updated just now",
+        "Usage 9  [month]  codex (ChatG… · updated just now",
         cx_50.row(0),
     );
 
@@ -2982,20 +3009,20 @@ test "header shows account before freshness at 80 cols, ellipsizes or drops it b
     var gk_80 = try draw(gk_proj, 80, 40);
     defer gk_80.deinit();
     try testing.expectEqualStrings(
-        "Usage 2                                            grok (xAI) · updated just now",
+        "Usage 2  session  [provider]                       grok (xAI) · updated just now",
         gk_80.row(0),
     );
 
     var gk_50 = try draw(gk_proj, 50, 40);
     defer gk_50.deinit();
     try testing.expectEqualStrings(
-        "Usage 2              grok (xAI) · updated just now",
+        "Usage 2  session  [provider]      updated just now",
         gk_50.row(0),
     );
 
     var gk_30 = try draw(gk_proj, 30, 40);
     defer gk_30.deinit();
-    try testing.expectEqualStrings("Usage 2       updated just now", gk_30.row(0));
+    try testing.expectEqualStrings("Usage 2  [provider]", gk_30.row(0));
 
     // Long Codex profile name cuts at the end so the start stays readable and freshness stays whole.
     var long_codex_usage = test_business;
@@ -3008,7 +3035,7 @@ test "header shows account before freshness at 80 cols, ellipsizes or drops it b
     var long_cx_80 = try draw(.{ .active = true, .snapshot = &long_cx }, 80, 40);
     defer long_cx_80.deinit();
     try testing.expectEqualStrings(
-        "Usage 9  today  7d  [month]  codex (ChatGPT), Alexandria Qui… · updated just now",
+        "Usage 9  session  today  7d  [month]  codex (ChatGPT), Alexa… · updated just now",
         long_cx_80.row(0),
     );
 
